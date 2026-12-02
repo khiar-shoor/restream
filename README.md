@@ -1,6 +1,10 @@
 # RTMP Restream Bridge for Restricted Networks (Twitch & Kick & YouTube)
 
-This guide walks you through setting up a lightweight Docker RTMP restream bridge using Nginx and Stunnel on Runflare. It routes a single OBS stream to Twitch and Kick (RTMPS) with zero transcoding, bypassing strict national firewalls or Layer 7 web proxies by using direct TCP connections.
+This guide walks you through setting up a lightweight Docker RTMP restream bridge using Nginx on Runflare. It routes a single OBS stream to Twitch, Kick (RTMPS), and YouTube with zero transcoding, bypassing strict national firewalls or Layer 7 web proxies by using direct TCP connections.
+
+> **Note:** Kick only accepts RTMPS (RTMP over TLS) on port 443, and its plain port 1935 does not speak RTMP. Nginx's RTMP module cannot push RTMPS directly, so when Kick is enabled the container runs a small FFmpeg relay: it pulls the stream from the local Nginx server and republishes it to Kick over RTMPS using stream copy (`-c copy`), so nothing is re-encoded. No stunnel is used.
+>
+> Before changing `nginx.conf` or `kick.sh`, read [`TESTING.md`](TESTING.md). It lists what has been verified locally, what cannot be tested without a VPN, and the fixes that must not be undone.
 
 ---
 
@@ -41,7 +45,7 @@ Go to the **New Deployment (استقرار جدید)** section. You can deploy u
 2. Drag and drop, or upload the ZIP file directly into the deployment area.
 3. Start the deployment.
 
-### Option A: Direct GitHub Link
+### Option B: Direct GitHub Link
 1. Select **Git**.
 2. Choose **Classic GitHub (گیت هاب کلاسیک)**.
 3. Enter the repository URL: `https://github.com/khiar-shoor/restream.git`
@@ -113,6 +117,27 @@ Now that your server is running and your direct NodePort is open, configure OBS 
 Your stream will now hit your custom Nginx server and automatically branch out to your selected platforms!
 
 ![img.png](screenshots/obs.png)
+
+---
+
+## 🧰 Troubleshooting
+
+* **OBS says "Failed to connect to server"**
+  * Re-check the NodePort address and external port in Runflare after every redeploy — the external port can change.
+  * Make sure you created a **new deployment** (rebuild), not just restarted the old container.
+* **Kick starts ~20–25 seconds after OBS**
+  * Startup only, not ongoing delay. Twitch/YouTube start immediately. Details in `TESTING.md`.
+* **Kick is not receiving the stream**
+  * The container writes Nginx and FFmpeg logs to the service output. Open the service logs in Runflare and look for `[restream]`, `exec: starting`, or FFmpeg errors.
+  * Verify `KICK_KEY` is set and that `PLATFORMS` includes `kick`.
+  * When a stream starts you should see `[kick] relay starting` followed by an FFmpeg `Output #0, flv, to 'rtmps://...'` block. If you only see `[kick] missing stream name or KICK_KEY`, the key did not reach the container.
+  * Kick needs a few seconds to accept the RTMPS publish. If FFmpeg prints `Server error` or a TLS error, wait for the automatic retry, or restart the stream in OBS.
+* **The stream is audio-only on Kick**
+  * In the service log, the relay's `Input #0` block will list only `Audio` and no `Video`.
+  * In OBS, set **Settings > Output > Streaming > Video Encoder** to **H.264** (x264 or a hardware H.264 encoder). HEVC/AV1 is not supported by nginx-rtmp and its video is dropped.
+  * Set **Keyframe Interval** to **2 seconds**. A long interval means the relay waits a long time for a keyframe (or never gets one).
+* **Nothing is listening on port 8000**
+  * The logs will show an `[emerg]` line if Nginx failed to start. Share that line to debug the configuration.
 
 ---
 

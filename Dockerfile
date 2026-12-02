@@ -1,19 +1,20 @@
-FROM alpine:latest
+FROM alpine:3.23
 
-# Install Nginx, the RTMP module, Stunnel, and gettext (for envsubst)
-RUN apk add --no-cache nginx nginx-mod-rtmp stunnel gettext
+# Install Nginx, the RTMP module, gettext (for envsubst), CA certificates,
+# and FFmpeg. FFmpeg is used to republish the local stream to Kick over
+# RTMPS (TLS).
+RUN apk add --no-cache nginx nginx-mod-rtmp gettext ca-certificates ffmpeg
 
 # Copy our configuration files into the container
 COPY nginx.conf /etc/nginx/nginx.conf
-COPY stunnel.conf /etc/stunnel/stunnel.conf
 COPY start.sh /start.sh
+COPY kick.sh /kick.sh
 
-# Make the startup script executable
-RUN chmod +x /start.sh
+# Make the scripts executable
+RUN chmod +x /start.sh /kick.sh
 
 # Expose port 8000 for Runflare
 EXPOSE 8000
 
 # Run the startup script
 CMD ["/start.sh"]
-
