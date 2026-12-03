@@ -10,6 +10,11 @@ export PUSH_TWITCH=""
 export PUSH_KICK=""
 export PUSH_YOUTUBE=""
 
+# 1 = start the Kick relay at boot and let it wait for OBS.
+# 0 = start it when OBS publishes (exec_push).
+# Pre-starting removes the FFmpeg startup delay.
+PRE_START_KICK=0
+
 # Check for Twitch
 if echo "$PLATFORMS" | grep -iq "twitch"; then
     if [ -n "$TWITCH_KEY" ]; then
@@ -22,9 +27,22 @@ fi
 # Check for Kick
 # nginx-rtmp calls /kick.sh with the published stream name. The script pulls
 # the stream from this server and republishes it to Kick over RTMPS (TLS).
+#
+# When OBS_STREAM_KEY is set the stream name is known in advance, so the relay
+# can be started at boot and wait for OBS. That removes the FFmpeg startup
+# delay (~5-25 s) and starts Kick from the first keyframe. Without a fixed
+# stream name (open server) we fall back to exec_push.
 if echo "$PLATFORMS" | grep -iq "kick"; then
     if [ -n "$KICK_KEY" ]; then
-        export PUSH_KICK="exec_push /kick.sh \$name;"
+        if [ -n "$OBS_STREAM_KEY" ]; then
+            PRE_START_KICK=1
+            # Stop the pre-started relay when OBS stops. nginx keeps a player
+            # connection open after the publisher leaves but does not feed it
+            # the next publisher, so the relay must be restarted per session.
+            export PUSH_KICK="exec_publish_done /kick-stop.sh \$name;"
+        else
+            export PUSH_KICK="exec_push /kick.sh \$name;"
+        fi
     else
         echo "[restream] KICK_KEY is empty; skipping Kick" >&2
     fi
@@ -71,6 +89,15 @@ if ! nginx -t; then
 fi
 
 echo "[restream] nginx configuration OK; starting server on :8000" >&2
+
+# Pre-start the Kick relay when the stream name is fixed. kick.sh connects to
+# the local RTMP server and waits; nginx-rtmp holds the player connection and
+# feeds it from the first keyframe once OBS publishes. Retry if nginx is not
+# listening yet, and restart the relay after each stream ends.
+if [ "$PRE_START_KICK" = "1" ]; then
+    echo "[restream] pre-starting Kick relay for stream '$OBS_STREAM_KEY'" >&2
+    /kick-loop.sh "$OBS_STREAM_KEY" &
+fi
 
 # Start Nginx (exec so it becomes PID 1 and receives stop signals directly)
 exec nginx -g 'daemon off;'

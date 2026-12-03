@@ -12,8 +12,11 @@ are not possible.
   terminator): video and audio are forwarded with `-c copy`.
 - The **real Runflare deployment** has since been verified: Kick receives H.264
   video and AAC audio. Twitch and YouTube use the unchanged direct `push` path.
-- Kick starts ~20–25 s after OBS (startup only, not ongoing latency). See
-  **Kick startup delay** below.
+- Kick is **pre-started** when `OBS_STREAM_KEY` is set: the relay is already
+  connected to the local RTMP server before OBS publishes, so Kick joins from
+  the first keyframe (~1–3 s). Without `OBS_STREAM_KEY`, the relay starts on
+  demand (~5–25 s). Startup only, not ongoing latency. See **Kick startup
+  delay** below.
 - Real **Kick / Twitch / YouTube** TLS is still **not testable from a dev
   machine** (the VPN resets it). Do not loop on trying to reach them.
 
@@ -32,6 +35,11 @@ are not possible.
 | Relay exits when the publisher disconnects | OK |
 | Twitch-only config with no `KICK_KEY` starts cleanly | OK |
 | Relay waits for the first video keyframe before starting | OK (see below) |
+| Pre-started relay connects and waits before OBS publishes | OK (`play:` before `publish:`) |
+| Pre-started relay receives the stream from the first keyframe | OK (`start 0.023000`) |
+| Relay restarts for a second publish after OBS stops | OK (new `play:` after stop) |
+| `exec_publish_done` stops the relay via `/tmp/kick.stop` | OK |
+| Fallback `exec_push /kick.sh $name` when `OBS_STREAM_KEY` is unset | OK |
 
 ## What cannot be verified locally
 
@@ -56,7 +64,9 @@ The real deployment has since been verified; see **Verified in production
 - OBS was set to **H.264** with a **2 s keyframe interval**.
 - A transient relay disconnect was observed and recovered automatically after
   ~5 s (nginx respawned the relay). A short gap on Kick is possible.
-- Kick starts ~20–25 s after OBS; see **Kick startup delay** below.
+- Kick started ~20–25 s after OBS with the on-demand relay; see **Kick startup
+  delay** below. The pre-started relay is now implemented and locally verified,
+  but has not yet been measured in production.
 
 ## Kick startup delay (~20–25 s)
 
@@ -95,17 +105,51 @@ Cause:
   larger than the 2 s keyframe interval, so the keyframe wait is not the main
   cause.
 
-Options:
+Mitigations:
 
-1. **More CPU/RAM** may reduce it if the container is CPU-starved. Not
-   guaranteed.
-2. **Pre-start the relay** at container boot using `OBS_STREAM_KEY` as the input
-   stream name, so it is already connected when OBS starts. This would remove
-   most of the delay but is **not implemented** (the current code uses
-   `exec_push`). It only works when `OBS_STREAM_KEY` is set.
+1. **More CPU/RAM** shortens the on-demand startup if the container is
+   CPU-starved. It reduced the observed gap from ~20–25 s to ~5 s at 0.4 GHz,
+   but it does not remove the keyframe wait and costs more continuously.
+2. **Pre-started relay** (implemented, see below) removes the spawn/connect
+   delay and starts from the first keyframe. It is the deterministic fix.
 
 Do not remove `wait_key on;` to try to speed up startup. It prevents audio-only
 relays; a few seconds of startup delay is the better trade-off.
+
+## Pre-started relay (implemented)
+
+When Kick is enabled **and `OBS_STREAM_KEY` is set**, `start.sh` starts
+`/kick-loop.sh "$OBS_STREAM_KEY"` before Nginx. The relay connects to
+`rtmp://127.0.0.1:8000/live/<OBS_STREAM_KEY>` and waits. nginx-rtmp holds that
+player connection, so when OBS publishes the relay receives the stream from the
+first keyframe. Local test: `start 0.023000` for both the first and second
+session.
+
+Expected Kick start: ~1–3 s after OBS (plus the Kick RTMPS handshake), versus
+~5–25 s for the on-demand path.
+
+How it behaves:
+
+- **Requires `OBS_STREAM_KEY`.** Without it the stream name is unknown, so the
+  container falls back to `exec_push /kick.sh $name` (starts when OBS publishes).
+- **Restarts after every session.** `exec_publish_done /kick-stop.sh $name`
+  drops `/tmp/kick.stop`; `kick-loop.sh` sees it, stops the old relay, and
+  starts a new one. This also gives each OBS session a clean timestamp base and
+  avoids the `Non-monotonic DTS` warnings that appear when one relay spans two
+  publisher sessions.
+- **Idle between streams.** The relay stays connected to local Nginx with
+  near-zero CPU. This is intentional.
+- **Quick stop/start** within ~2 s may miss the first moment while the relay
+  reconnects. Normal single-session use is unaffected. If you need a guaranteed
+  clean Kick start, wait ~3–5 s after stopping OBS before restarting.
+- **Users.** `kick-loop.sh` runs as root (started by `start.sh`), while
+  `exec_publish_done` runs as the unprivileged `nginx` worker. The stop script
+  therefore uses a flag file instead of `kill`; the loop does the signalling.
+- **`worker_rlimit_nofile 8192;` is required.** nginx-rtmp's exec module closes
+  every descriptor up to `RLIMIT_NOFILE` in the forked child before `exec`.
+  Runflare's default limit was `1048576`, so `/kick-stop.sh` took ~16 s to run
+  and `exec_push /kick.sh` took ~20–25 s. With this directive the child only
+  closes 8192 descriptors and starts immediately.
 
 ## Bugs that were found and fixed
 
@@ -124,7 +168,8 @@ These are easy to reintroduce, so keep the fixes:
 3. **nginx-rtmp closes stdio for `exec` children.**
    The relay cannot write to stdout/stderr. `kick.sh` appends to `/tmp/kick.log`
    and `start.sh` tails that file to the container log. The log file is created
-   and made writable by `start.sh` because the relay runs as the `nginx` user.
+   and made writable by `start.sh`; an on-demand `exec_push` relay runs as the
+   `nginx` user, while the pre-started relay runs as root.
 
 4. **The relay could start audio-only.**
    ffmpeg gave up probing before the first video keyframe and treated the input
@@ -135,6 +180,29 @@ These are easy to reintroduce, so keep the fixes:
    The Kick key is passed with `-rtmp_app app -rtmp_playpath "$KICK_KEY"`
    instead of being embedded in the URL, so it is not printed in ffmpeg output.
    Keep this pattern.
+
+6. **One relay across two OBS sessions rewinds the output timestamps.**
+   If the pre-started relay is left connected when OBS stops, nginx-rtmp will
+   feed it the next publisher from the new session's timestamp zero. FFmpeg
+   then logs a burst of `Non-monotonic DTS` warnings and clamps the new
+   session's first ~1.3 s onto the old session's last DTS. It usually keeps
+   playing, but the start of the second session can stutter. The relay is
+   deliberately restarted per session with `exec_publish_done /kick-stop.sh`
+   plus `/kick-loop.sh` to avoid this.
+
+7. **The nginx worker cannot signal the root-owned relay.**
+   `exec_publish_done` runs as the `nginx` user (uid 100), so `kill` on the
+   relay started by `start.sh` (root) fails silently. `kick-stop.sh` only writes
+   `/tmp/kick.stop`; `kick-loop.sh` (root) watches it and stops the relay. Do not
+   replace this with a direct `kill` from the nginx user.
+
+8. **The container's huge file-descriptor limit delayed every `exec` child.**
+   The boot log showed `getrlimit(RLIMIT_NOFILE): 1048576:1048576`. nginx-rtmp's
+   exec module closes every descriptor up to that limit in the forked child
+   before running the command. That is why `/kick-stop.sh` started at 02:03:07
+   but only ran ~16 s later, and why the on-demand `/kick.sh` took ~20–25 s to
+   connect. Fixed with `worker_rlimit_nofile 8192;` in `nginx.conf`. Do not
+   remove it; without it the pre-started relay fixes only the first session.
 
 ## Audio-only relay (Kick receives no video)
 
@@ -190,13 +258,20 @@ directive is rejected with `unknown directive "gop_cache"`). Do not add it.
    - `[restream] platforms=...`
    - `[restream] keys: ... kick=set ...`
    - `[restream] nginx configuration OK`
-   - `publish: name='...'`
-   - `exec: starting managed child '/kick.sh'`
-   - `[kick] relay starting`
+   - With `OBS_STREAM_KEY` set (pre-started path):
+     - `[restream] pre-starting Kick relay for stream '...'`
+     - `[kick] relay starting` and a `play:` line **before** OBS `publish:`
+     - `Input #0 ... start: 0.0...` (it joined at the beginning)
+     - after OBS stops: `exec: starting unmanaged child '/kick-stop.sh'`, then
+       a new `play:` within ~1–2 s (not ~16 s; see bug 8)
+   - Without `OBS_STREAM_KEY` (fallback path):
+     - `publish: name='...'`
+     - `exec: starting managed child '/kick.sh'`
+     - `[kick] relay starting`
    - ffmpeg `Output #0, flv, to 'rtmps://...'`
 5. If Kick fails, the ffmpeg error in the log is the useful signal (TLS, auth,
-   or "Server error"). nginx-rtmp respawns the relay automatically, so a
-   transient failure retries on its own.
+   or "Server error"). In the pre-start path `kick-loop.sh` restarts the relay
+   automatically; in the fallback path nginx-rtmp respawns it.
 
 ## Local mock used for the verified test
 
@@ -209,3 +284,8 @@ Kept out of the repository (under `/tmp/opencode/mock/`):
 
 To repeat the test: run a publisher to the bridge, then pull
 `rtmp://<mock>:19350/app/testkey` and confirm both a video and an audio stream.
+
+The pre-start test used the same image with a `kick.sh` variant that records to
+`/tmp/out.flv` instead of pushing to Kick. Verified: `play:` before `publish:`,
+`start 0.023000` on both the first and second session, and a new `play:` about
+2 s after the publisher stopped.
